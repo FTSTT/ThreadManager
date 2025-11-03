@@ -87,7 +87,7 @@ Public Class ThreadManager
         Dim q As Integer = _queue.Count
         Dim r As Integer = _running.Count
         Dim done As Long = Interlocked.Exchange(_completedSinceLast, 0)
-        _log("[TM] " & Date.Now.ToString("HH:mm:ss") & " Queue=" & q.ToString() & ", Running=" & r.ToString() & _
+        _log("[TM] " & Date.Now.ToString("HH:mm:ss") & " Queue=" & q.ToString() & ", Running=" & r.ToString() &
              ", CompletedTotal=" & Interlocked.Read(_completedTotal).ToString() & " (+" & done.ToString() & "/5s)")
         If q = 0 AndAlso r = 0 Then
             Try
@@ -392,6 +392,89 @@ Public Class ThreadManager
             _tick.Set()
         End Try
     End Sub
+    ' 放在 ThreadManager 类内部（保持与现有字段同文件）
+    Public Structure WorkItemInfo
+        Public Id As Integer
+        Public Status As String       ' Queued/Running/Completed/Faulted/Canceled/Aborted/TimedOut
+        Public EnqueueTime As Date
+        Public StartTime As Date?
+        Public EndTime As Date?
+        Public TimeoutMs As Integer
+        Public TimedOut As Integer    ' 0/1
+        Public ErrorMessage As String ' 仅传文本，避免把 Exception 对象跨线程外泄
+    End Structure
+
+    Public Structure ThreadManagerStats
+        Public QueueCount As Integer
+        Public RunningCount As Integer
+        Public CompletedTotal As Long
+        Public MaxConcurrent As Integer
+        Public IsPaused As Boolean
+        Public DefaultSingleThreadTimeoutMs As Integer
+    End Structure
+
+    ' —— 统计快照：O(1)
+    Public Function GetStatsSnapshot() As ThreadManagerStats
+        Return New ThreadManagerStats With {
+        .QueueCount = _queue.Count,
+        .RunningCount = _running.Count,
+        .CompletedTotal = Threading.Interlocked.Read(_completedTotal),
+        .MaxConcurrent = _maxConcurrent,
+        .IsPaused = (Threading.Interlocked.CompareExchange(_isPaused, 0, 0) = 1),
+        .DefaultSingleThreadTimeoutMs = _defaultSingleThreadTimeoutMs
+    }
+    End Function
+
+    ' —— 运行中条目快照：遍历 ConcurrentDictionary 是线程安全的
+    Public Function GetRunningSnapshot(Optional maxItems As Integer = Integer.MaxValue) As List(Of WorkItemInfo)
+        Dim list As New List(Of WorkItemInfo)
+        For Each kv In _running
+            If list.Count >= maxItems Then Exit For
+            Dim w = kv.Value
+            list.Add(Simplify(w))
+        Next
+        ' 为了稳定输出顺序，按 Id 排序（可选）
+        list.Sort(Function(a, b) a.Id.CompareTo(b.Id))
+        Return list
+    End Function
+
+    ' —— 队列快照：使用 ToArray() 拿到静态副本，避免遍历时与出队竞争
+    Public Function GetQueueSnapshot(Optional maxItems As Integer = Integer.MaxValue) As List(Of WorkItemInfo)
+        Dim arr = _queue.ToArray()
+        Dim list As New List(Of WorkItemInfo)(Math.Min(maxItems, arr.Length))
+        For i = 0 To Math.Min(maxItems, arr.Length) - 1
+            list.Add(Simplify(arr(i)))
+        Next
+        Return list
+    End Function
+
+    ' —— 按 Id 查询（先查运行中，再在队列副本里查）
+    Public Function TryGetWorkItemInfo(id As Integer, ByRef info As WorkItemInfo) As Boolean
+        Dim wi As WorkItem = Nothing
+        If _running.TryGetValue(id, wi) Then
+            info = Simplify(wi) : Return True
+        End If
+        For Each q In _queue.ToArray()
+            If q.Id = id Then info = Simplify(q) : Return True
+        Next
+        info = Nothing
+        Return False
+    End Function
+
+    ' —— 将内部 WorkItem 压缩为可公开的数据
+    Private Shared Function Simplify(w As WorkItem) As WorkItemInfo
+        Return New WorkItemInfo With {
+        .Id = w.Id,
+        .Status = w.Status,
+        .EnqueueTime = w.EnqueueTime,
+        .StartTime = w.StartTime,
+        .EndTime = w.EndTime,
+        .TimeoutMs = w.TimeoutMs,
+        .TimedOut = w.TimedOut,
+        .ErrorMessage = If(w.Error Is Nothing, Nothing, w.Error.GetType().Name & ": " & w.Error.Message)
+    }
+    End Function
+
 End Class
 
 Public Module ThreadHub
@@ -449,4 +532,25 @@ Public Module ThreadHub
             CurrentManager.MaxConcurrent = n
         End If
     End Sub
+
+    Public Function GetStats() As ThreadManager.ThreadManagerStats
+        If Object.ReferenceEquals(CurrentManager, Nothing) Then ThreadHub.Init(Environment.ProcessorCount)
+        Return CurrentManager.GetStatsSnapshot()
+    End Function
+
+    Public Function ListRunning(Optional maxItems As Integer = Integer.MaxValue) As List(Of ThreadManager.WorkItemInfo)
+        If Object.ReferenceEquals(CurrentManager, Nothing) Then ThreadHub.Init(Environment.ProcessorCount)
+        Return CurrentManager.GetRunningSnapshot(maxItems)
+    End Function
+
+    Public Function ListQueued(Optional maxItems As Integer = Integer.MaxValue) As List(Of ThreadManager.WorkItemInfo)
+        If Object.ReferenceEquals(CurrentManager, Nothing) Then ThreadHub.Init(Environment.ProcessorCount)
+        Return CurrentManager.GetQueueSnapshot(maxItems)
+    End Function
+
+    Public Function FindWorkItem(id As Integer, ByRef info As ThreadManager.WorkItemInfo) As Boolean
+        If Object.ReferenceEquals(CurrentManager, Nothing) Then ThreadHub.Init(Environment.ProcessorCount)
+        Return CurrentManager.TryGetWorkItemInfo(id, info)
+    End Function
+
 End Module
